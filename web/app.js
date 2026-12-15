@@ -332,7 +332,7 @@ async function bookScreen(patientId, params) {
 
 // 6. Callback inbox
 async function callbacksScreen() {
-  const { callbacks } = await call('list_callbacks');
+  const { callbacks, waiting } = await call('list_callbacks');
   refreshCount();
   const card = c => {
     const owner = h('select', {}, h('option', { value: '' }, 'Nobody'), options.staff.map(s => h('option', { value: s.id, selected: s.id === c.owner?.id }, s.name)));
@@ -344,11 +344,23 @@ async function callbacksScreen() {
     for (const x of [owner, status]) x.addEventListener('change', save);
     return h('article', { class: 'panel two' }, h('div', { class: 'stack' },
       h('div', {}, h('div', { class: 'row' }, h('h2', {}, c.callerName), h('span', { class: `tag ${{ open: 'warn', in_progress: 'info', done: 'ok' }[c.status]}` }, STATUS[c.status])), h('p', { class: 'muted' }, moment(c.at), ' · ', h('a', { href: `tel:${c.phone.replace(/[^\d+]/g, '')}`, class: 'num' }, c.phone))),
-      h('p', { class: 'prose' }, c.summary), c.transcript && h('details', {}, h('summary', {}, 'Transcript'), h('p', { class: 'prose' }, c.transcript)), c.patientId && h('p', {}, h('a', { href: link('patient', c.patientId) }, 'Open patient'), ' ', toCheck(c))),
+      h('p', { class: 'prose' }, c.summary), c.hasTranscript && transcriptOf(c), c.patientId && h('p', {}, h('a', { href: link('patient', c.patientId) }, 'Open patient'), ' ', toCheck(c))),
     h('div', { class: 'form-grid' }, field('Owner', owner), field('Status', status)));
   };
+  const transcriptOf = c => {
+    const text = h('p', { class: 'prose' }, 'Loading…'), box = h('details', {}, h('summary', {}, 'Transcript'), text);
+    let loaded = false;
+    box.addEventListener('toggle', async () => {
+      if (!box.open || loaded) return;
+      loaded = true;
+      try { text.textContent = (await call('get_transcript', { callbackId: c.id })).transcript; }
+      catch (err) { loaded = false; text.textContent = err.message; }
+    });
+    return box;
+  };
   const done = callbacks.filter(c => c.status === 'done'), todo = callbacks.filter(c => c.status !== 'done');
-  return [h('h1', { tabindex: -1 }, 'Callbacks'), todo.length ? todo.map(card) : h('p', { class: 'panel' }, 'Nothing is waiting.'), done.length > 0 && h('h2', {}, 'Done'), done.map(card)];
+  return [h('h1', { tabindex: -1 }, 'Callbacks'), todo.length ? todo.map(card) : h('p', { class: 'panel' }, 'Nothing is waiting.'),
+    waiting > todo.length && h('p', { class: 'notice' }, `Showing the oldest ${todo.length} of ${waiting}. Finish some to see the rest.`), done.length > 0 && h('h2', {}, 'Done'), done.map(card)];
 }
 
 addEventListener('hashchange', route);

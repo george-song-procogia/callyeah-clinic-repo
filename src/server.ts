@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { readFileSync } from 'node:fs';
+import { isIPv6 } from 'node:net';
 import { signIn } from './auth.ts';
 import type { Actor } from './clinic-store.ts';
 import { Input, Refusal } from './input.ts';
@@ -9,7 +10,7 @@ import { runTool } from './tools.ts';
 export type ServerConfig = Clinic & { /** The exact address staff open, such as https://clinic.example. */ publicOrigin: string;
   /** True only behind a proxy that sets X-Forwarded-For itself. */ trustProxy: boolean };
 const MAX_BODY = 256 * 1024, IDLE_MS = 15 * 60_000, SESSION_MS = 12 * 3_600_000;
-const COOKIE = 'clinic_session', WINDOW_MS = 60_000, SIGN_INS_PER_ADDRESS = 30, SIGN_INS_PER_WINDOW = 600, CALLS_PER_WINDOW = 600;
+const WINDOW_MS = 60_000, SIGN_INS_PER_ADDRESS = 30, CALLS_PER_WINDOW = 600, PASSWORD_CHECKS_AT_ONCE = 20;
 
 const files = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']], ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
@@ -24,8 +25,10 @@ const headers = {
 
 export function createClinicServer(config: ServerConfig) {
   const origin = new URL(config.publicOrigin), secure = origin.protocol === 'https:';
+  // Browsers accept the __Host- prefix only from this exact host over https, so a neighbouring site can't plant a session.
+  const COOKIE = secure ? '__Host-clinic_session' : 'clinic_session';
   const counts = new Map<string, number>();
-  let windowStart = 0;
+  let windowStart = 0, passwordChecks = 0;
   /** Allows `max` requests a minute for each key. */
   const limit = (key: string, max: number) => {
     const now = Date.now();
@@ -54,11 +57,16 @@ export function createClinicServer(config: ServerConfig) {
     if (!bearer && req.headers.origin !== origin.origin) throw new Refusal(403, 'wrong_origin', 'Request came from another site');
 
     if (path === '/api/sign-in') {
-      limit(`sign-in from ${addressOf(req)}`, SIGN_INS_PER_ADDRESS);
-      limit('sign-in', SIGN_INS_PER_WINDOW);
+      const address = addressOf(req);
+      limit(`sign-in from ${address}`, SIGN_INS_PER_ADDRESS);
       const input = new Input(await readJson(req));
-      const session = await signIn(config.store, now, input.text('username', 'Username'), input.text('password', 'Password', 200), input.text('code', 'Code', 10));
-      config.store.log({ at: now.getTime(), userId: session.userId ?? 'unknown', action: 'sign_in', outcome: session.token ? 'ok' : 'refused' });
+      const details = [input.text('username', 'Username'), input.text('password', 'Password', 200), input.text('code', 'Code', 10)] as const;
+      // Checking a password is slow on purpose, so only a few may wait at a time.
+      if (passwordChecks >= PASSWORD_CHECKS_AT_ONCE) throw new Refusal(503, 'busy', 'Sign-in is busy. Try again in a few seconds.');
+      passwordChecks++;
+      const session = await signIn(config.store, now, address, ...details).finally(() => { passwordChecks--; });
+      if (session.paused) console.warn(`Sign-in is paused for ${session.userId} after repeated failures`);
+      config.store.log({ at: now.getTime(), userId: session.userId ?? 'unknown', action: 'sign_in', outcome: session.token ? 'ok' : session.paused ? 'paused' : 'refused' });
       if (!session.token) throw new Refusal(401, 'sign_in_failed', 'Those details did not work. After several failed tries, wait 15 minutes.');
       res.setHeader('set-cookie', cookie(session.token, SESSION_MS / 1000));
       return json(res, 200, {});
@@ -74,16 +82,21 @@ export function createClinicServer(config: ServerConfig) {
     const tool = path.match(/^\/api\/tools\/([a-z_]{1,40})$/)?.[1];
     // The app polls this one unattended, so it must not keep an abandoned session open.
     const keepAlive = tool !== 'callback_count';
-    const actor = bearer ? agentActor(bearer, req.headers['x-call-id']) : token ? config.store.actorForSession(token, now.getTime(), IDLE_MS, SESSION_MS, keepAlive) : undefined;
-    if (!actor) throw new Refusal(401, 'signed_out', 'Sign in to continue');
-    limit(actor.id, CALLS_PER_WINDOW);
+    const currentActor = () => {
+      const actor = bearer ? agentActor(bearer, req.headers['x-call-id']) : token ? config.store.actorForSession(token, config.clock().getTime(), IDLE_MS, SESSION_MS, keepAlive) : undefined;
+      if (!actor) throw new Refusal(401, 'signed_out', 'Sign in to continue');
+      return actor;
+    };
+    limit(currentActor().id, CALLS_PER_WINDOW);
     if (!tool) throw new Refusal(404, 'not_found', 'Not found');
-    json(res, 200, await runTool(config, actor, tool, await readJson(req)));
+    const body = await readJson(req);
+    // Checked again: the account may have been turned off while the body was arriving.
+    json(res, 200, await runTool(config, currentActor(), tool, body));
   }
 
   /** The proxy appends the address it saw, so only the last entry can be trusted. */
-  const addressOf = (req: IncomingMessage) =>
-    (config.trustProxy && String(req.headers['x-forwarded-for'] ?? '').split(',').at(-1)!.trim()) || req.socket.remoteAddress;
+  const addressOf = (req: IncomingMessage) => network(
+    (config.trustProxy && String(req.headers['x-forwarded-for'] ?? '').split(',').at(-1)!.trim()) || req.socket.remoteAddress || 'unknown');
 
   function agentActor(key: string, callId: string | string[] | undefined): Actor | undefined {
     const actor = config.store.actorForKey(key);
@@ -92,7 +105,7 @@ export function createClinicServer(config: ServerConfig) {
     return { ...actor, callId };
   }
 
-  const server = createServer((req, res) => {
+  const server = createServer({ requestTimeout: 15_000, headersTimeout: 10_000, connectionsCheckingInterval: 5_000 }, (req, res) => {
     for (const [k, v] of Object.entries(headers)) res.setHeader(k, v);
     if (secure) res.setHeader('strict-transport-security', 'max-age=31536000');
     handle(req, res).catch((error: unknown) => {
@@ -105,11 +118,18 @@ export function createClinicServer(config: ServerConfig) {
       json(res, 500, { error: { code: 'error', message: 'Something went wrong. Nothing more is known; try again.' } });
     });
   });
-  server.requestTimeout = 15_000;
-  server.headersTimeout = 10_000;
   return server;
 }
 
+/** One IPv6 customer controls a whole /64, so that counts as one address. IPv4 written as IPv6 counts as IPv4. */
+function network(address: string) {
+  const ip = address.toLowerCase().split('%')[0]!, mapped = ip.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/)?.[1];
+  if (mapped) return mapped;
+  if (!isIPv6(ip)) return ip;
+  const [left = [], right = []] = ip.replace(/\d+\.\d+\.\d+\.\d+$/, '0:0').split('::').map(side => side.split(':').filter(Boolean));
+  const groups = [...left, ...Array<string>(8 - left.length - right.length).fill('0'), ...right];
+  return groups.slice(0, 4).map(g => parseInt(g, 16).toString(16)).join(':');
+}
 function json(res: ServerResponse, status: number, body: object) {
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify(body));
 }

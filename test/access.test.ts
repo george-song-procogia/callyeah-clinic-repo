@@ -63,7 +63,7 @@ test('requests from other sites, other hosts or without credentials are refused'
 test('T8: the voice agent is refused notes, results, settings and staff-only tools', async t => {
   const c = await startClinic(t), agent = c.agent();
   for (const tool of ['clinical_notes', 'results', 'settings', 'list_users', 'set_user_active', 'get_patient', 'day_schedule',
-    'set_flag', 'remove_flag', 'add_note', 'list_callbacks', 'update_callback', 'mark_reviewed', 'patient_activity', 'constructor', '__proto__'])
+    'set_flag', 'remove_flag', 'add_note', 'list_callbacks', 'get_transcript', 'update_callback', 'mark_reviewed', 'patient_activity', 'constructor', '__proto__'])
     assert.equal((await agent(tool)).status, 403, tool);
   assert.equal((await agent('options')).status, 200);
 });

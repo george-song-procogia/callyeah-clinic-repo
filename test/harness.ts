@@ -16,7 +16,7 @@ const SECRET = Buffer.from('12345678901234567890');
 export type Reply = { status: number; body: any; headers: Headers };
 export type Call = (tool: string, body?: unknown) => Promise<Reply>;
 
-export async function startClinic(t: TestContext, opts: { at?: string; wrap?: (r: RecordSystem) => RecordSystem; trustProxy?: boolean } = {}) {
+export async function startClinic(t: TestContext, opts: { at?: string; wrap?: (r: RecordSystem) => RecordSystem; trustProxy?: boolean; publicOrigin?: string } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'clinic-'));
   let now = new Date(opts.at ?? '2030-01-06T20:00:00Z');
   const clock = () => now;
@@ -30,7 +30,7 @@ export async function startClinic(t: TestContext, opts: { at?: string; wrap?: (r
   for (const role of ['moa', 'manager', 'doctor', 'administrator'] as Role[])
     store.addUser({ id: role, username: role, name: `The ${role}`, role, passwordHash: await hashPassword(PASSWORD), totpSecret: SECRET });
   const agentKey = store.addAgent({ id: 'agent', name: 'Voice agent' });
-  const server = createClinicServer({ store, records: opts.wrap ? opts.wrap(records) : records, clock, publicOrigin: ORIGIN, timeZone: 'America/Vancouver',
+  const server = createClinicServer({ store, records: opts.wrap ? opts.wrap(records) : records, clock, publicOrigin: opts.publicOrigin ?? ORIGIN, timeZone: 'America/Vancouver',
     trustProxy: opts.trustProxy ?? false, questionnaireUrl: 'https://clinic.example/new-patients' });
   await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
   t.after(() => { server.closeAllConnections(); server.close(); });
@@ -59,7 +59,7 @@ export async function startClinic(t: TestContext, opts: { at?: string; wrap?: (r
   };
   const agent = (callId = 'call-1'): Call => (tool, body = {}) =>
     send(`/api/tools/${tool}`, body, { authorization: `Bearer ${agentKey}`, 'x-call-id': callId });
-  return { send, signIn, as, agent, advance, records };
+  return { send, signIn, as, agent, advance, records, port };
 }
 
 export const SHIRIN = {

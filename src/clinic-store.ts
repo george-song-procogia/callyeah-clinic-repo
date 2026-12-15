@@ -3,7 +3,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 
 export type Role = 'moa' | 'manager' | 'doctor' | 'administrator' | 'agent';
 export type Actor = { id: string; name: string; role: Role; /** Set for the voice agent: one value per phone call. */ callId?: string };
-const LOG_PAGE = 200, FINISHED_SHOWN = 50;
+const LOG_PAGE = 200, FINISHED_SHOWN = 50, WAITING_SHOWN = 500;
 type Row = Record<string, unknown>;
 export type LogEntry = { at: number; userId: string; action: string; outcome: string; patientId?: string; detail?: string; callId?: string };
 export const FLAG_KINDS = ['unpaid_balance', 'message_only', 'other'] as const;
@@ -29,11 +29,12 @@ export class ClinicStore {
       PRAGMA foreign_keys = ON;
       CREATE TABLE IF NOT EXISTS user (
         id TEXT PRIMARY KEY, username TEXT UNIQUE, name TEXT NOT NULL, role TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1,
-        password_hash TEXT, totp_secret BLOB, last_code INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0,
-        paused_until INTEGER NOT NULL DEFAULT 0, key_digest TEXT UNIQUE) STRICT;
+        password_hash TEXT, totp_secret BLOB, last_code INTEGER NOT NULL DEFAULT 0,
+        key_digest TEXT UNIQUE) STRICT;
       CREATE TABLE IF NOT EXISTS session (digest TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES user, started INTEGER NOT NULL, seen INTEGER NOT NULL) STRICT;
       CREATE TABLE IF NOT EXISTS verified_caller (call_id TEXT NOT NULL, patient_id TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY (call_id, patient_id)) STRICT;
       CREATE TABLE IF NOT EXISTS call_count (call_id TEXT NOT NULL, what TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (call_id, what)) STRICT;
+      CREATE TABLE IF NOT EXISTS failure (key TEXT PRIMARY KEY, since INTEGER NOT NULL, n INTEGER NOT NULL) STRICT;
       CREATE TABLE IF NOT EXISTS needs_review (patient_id TEXT PRIMARY KEY) STRICT;
       CREATE TABLE IF NOT EXISTS tag (name TEXT PRIMARY KEY) STRICT;
       CREATE TABLE IF NOT EXISTS flag (id TEXT PRIMARY KEY, patient_id TEXT NOT NULL, kind TEXT NOT NULL, note TEXT NOT NULL) STRICT;
@@ -74,15 +75,23 @@ export class ClinicStore {
   }
   credentials(username: string) {
     const r = this.#all('SELECT * FROM user WHERE username = ? AND active = 1', username)[0];
-    return r && { id: String(r.id), passwordHash: String(r.password_hash), totpSecret: Buffer.from(r.totp_secret as Uint8Array), pausedUntil: Number(r.paused_until) };
+    return r && { id: String(r.id), passwordHash: String(r.password_hash), totpSecret: Buffer.from(r.totp_secret as Uint8Array) };
   }
-  recordFailure(id: string, limit: number, pausedUntil: number) {
-    this.#run(`UPDATE user SET paused_until = CASE WHEN failures + 1 >= ? THEN ? ELSE paused_until END,
-      failures = CASE WHEN failures + 1 >= ? THEN 0 ELSE failures + 1 END WHERE id = ?`, limit, pausedUntil, limit, id);
+  /** True once `max` failures have been counted for this key. It lasts `windowMs` from the failure that reached the limit. */
+  isPaused(key: string, max: number, windowMs: number, now: number) {
+    return this.#all('SELECT 1 FROM failure WHERE key = ? AND n >= ? AND since > ?', key, max, now - windowMs).length === 1;
   }
+  /** Counts a failure. True means this one reached the limit. */
+  countFailure(key: string, max: number, windowMs: number, now: number) {
+    this.#run('DELETE FROM failure WHERE since <= ?', now - windowMs);
+    this.#run('INSERT INTO failure VALUES (?, ?, 1) ON CONFLICT (key) DO UPDATE SET n = n + 1, since = CASE WHEN n + 1 = ? THEN excluded.since ELSE since END', key, now, max);
+    return this.#all('SELECT 1 FROM failure WHERE key = ? AND n = ?', key, max).length === 1;
+  }
+  forgetFailures(key: string) { this.#run('DELETE FROM failure WHERE key = ?', key); }
+  uncountFailure(key: string) { this.#run('UPDATE failure SET n = n - 1 WHERE key = ? AND n > 0', key); }
   /** Marks a code as used. False means this code, or a later one, was already used. */
   useCode(id: string, counter: number) {
-    return this.#run('UPDATE user SET last_code = ?, failures = 0 WHERE id = ? AND last_code < ?', counter, id, counter) === 1;
+    return this.#run('UPDATE user SET last_code = ? WHERE id = ? AND last_code < ?', counter, id, counter) === 1;
   }
   openSession(userId: string, now: number) {
     const token = newToken();
@@ -167,17 +176,21 @@ export class ClinicStore {
       id, c.at, c.callerName, c.phone, c.summary, c.transcript, c.patientId ?? null);
     return id;
   }
-  /** Every unfinished callback, oldest first, then the latest finished ones. */
+  /** Unfinished callbacks, oldest first, then the latest finished ones. Transcripts can be long, so they are read one at a time. */
   callbacks() {
-    const select = 'SELECT c.*, u.name AS owner_name FROM callback c LEFT JOIN user u ON u.id = c.owner_id';
-    return [...this.#all(`${select} WHERE c.status <> 'done' ORDER BY c.at`),
+    const select = 'SELECT c.id, c.at, c.caller_name, c.phone, c.summary, c.patient_id, c.status, c.owner_id, c.transcript <> \'\' AS has_transcript, u.name AS owner_name FROM callback c LEFT JOIN user u ON u.id = c.owner_id';
+    return [...this.#all(`${select} WHERE c.status <> 'done' ORDER BY c.at, c.rowid LIMIT ${WAITING_SHOWN}`),
       ...this.#all(`${select} WHERE c.status = 'done' ORDER BY c.at DESC LIMIT ${FINISHED_SHOWN}`)].map(r => ({
-      id: String(r.id), at: Number(r.at), callerName: String(r.caller_name), phone: String(r.phone), summary: String(r.summary), transcript: String(r.transcript),
+      id: String(r.id), at: Number(r.at), callerName: String(r.caller_name), phone: String(r.phone), summary: String(r.summary), hasTranscript: r.has_transcript === 1,
       patientId: r.patient_id == null ? null : String(r.patient_id), status: r.status as CallbackStatus,
       owner: r.owner_id == null ? null : { id: String(r.owner_id), name: String(r.owner_name) },
     }));
   }
   openCallbackCount() { return Number(this.#all(`SELECT count(*) AS n FROM callback WHERE status <> 'done'`)[0]!.n); }
+  transcript(id: string) {
+    const r = this.#all('SELECT transcript FROM callback WHERE id = ?', id)[0];
+    return r && String(r.transcript);
+  }
   callbackPatient(id: string) {
     const r = this.#all('SELECT patient_id FROM callback WHERE id = ?', id)[0];
     return r?.patient_id == null ? undefined : String(r.patient_id);

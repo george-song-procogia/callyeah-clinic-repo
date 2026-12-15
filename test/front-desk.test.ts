@@ -90,7 +90,8 @@ test('callbacks reach the inbox and can be assigned and finished', async t => {
   assert.ok(made.body.callbackId);
   assert.equal((await moa('callback_count')).body.open, 1);
   const [cb] = (await moa('list_callbacks')).body.callbacks;
-  assert.deepEqual([cb.callerName, cb.summary, cb.transcript, cb.owner, cb.status], ['Ali', 'Asked about a referral', 'Caller: hello', null, 'open']);
+  assert.deepEqual([cb.callerName, cb.summary, cb.hasTranscript, cb.owner, cb.status], ['Ali', 'Asked about a referral', true, null, 'open']);
+  assert.equal((await moa('get_transcript', { callbackId: cb.id })).body.transcript, 'Caller: hello');
   assert.equal((await moa('update_callback', { callbackId: cb.id, status: 'in_progress', ownerId: 'moa' })).status, 200);
   assert.deepEqual((await moa('list_callbacks')).body.callbacks[0].owner, { id: 'moa', name: 'The moa' });
   assert.equal((await moa('update_callback', { callbackId: cb.id, status: 'in_progress', ownerId: 'administrator' })).status, 400);

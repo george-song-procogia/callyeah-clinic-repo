@@ -1,19 +1,29 @@
 import { CALLBACK_STATUSES, FLAG_KINDS, type Actor, type Role } from './clinic-store.ts';
 import { oneAtATime, patientFrom, today, type Clinic, type Context } from './context.ts';
-import type { NewPatient, PatientQuery } from './record-system.ts';
+import type { NewPatient, Patient, PatientQuery } from './record-system.ts';
 import { book, bookingStatus, cancel, describe, refuseIfMessageOnly, replyWith, reschedule } from './booking.ts';
 import { Input, Refusal } from './input.ts';
-import { localNow } from './time.ts';
-import { fullName, nameKey } from './text.ts';
+import { addDays, localNow } from './time.ts';
+import { fullName, nameKey, phoneKey } from './text.ts';
 
 type Tool = { roles: readonly Role[]; run: (c: Context) => Promise<object> };
 
 const FRONT_DESK = ['moa', 'manager', 'doctor'] as const;
 const WITH_AGENT = [...FRONT_DESK, 'agent'] as const;
 const STAFF = [...FRONT_DESK, 'administrator'] as const;
-const VERIFIED_MS = 15 * 60_000, MAX_GUESSES = 5, MAX_CALLBACKS = 5;
+const VERIFIED_MS = 15 * 60_000, MAX_GUESSES = 5, MAX_CALLBACKS = 5, MAX_DAYS_AHEAD = 366;
+// The call ID comes from the caller's side, so wrong guesses are also limited across all calls.
+const ALL_CALLS_MS = 60 * 60_000, MAX_GUESSES_ALL_CALLS = 100;
 
 const tooManyAttempts = () => new Refusal(429, 'too_many_attempts', 'Too many tries on this call. Someone from the clinic needs to follow up.');
+
+/** Counted before searching, so guesses sent together can't slip past the limit. Call the result when the guess was right. */
+function useGuess({ store, actor, clock }: Context) {
+  const now = clock().getTime(), all = `identify ${actor.id}`;
+  if (store.isPaused(all, MAX_GUESSES_ALL_CALLS, ALL_CALLS_MS, now) || !store.useCallAllowance(actor.callId!, 'guess', MAX_GUESSES)) throw tooManyAttempts();
+  if (store.countFailure(all, MAX_GUESSES_ALL_CALLS, ALL_CALLS_MS, now)) console.warn('Phone identification is paused after repeated wrong guesses');
+  return { correct: () => store.uncountFailure(all), returnToCall: () => store.returnCallAllowance(actor.callId!, 'guess') };
+}
 
 async function findPatient(c: Context) {
   const { input, actor, records, store } = c;
@@ -21,15 +31,15 @@ async function findPatient(c: Context) {
     const name = input.name('name', 'Full name'), dateOfBirth = input.birthDate(today(c));
     if (!input.has('phone') && !input.has('healthNumber')) throw new Refusal(400, 'invalid', 'Phone or health number is required', { field: 'phone' });
     const query = { name, dateOfBirth, ...(input.has('phone') ? { phone: input.phone() } : {}), ...(input.has('healthNumber') ? { healthNumber: input.healthNumber() } : {}) };
-    // Counted before searching, so guesses sent together can't slip past the limit, and given back on a match.
-    if (!store.useCallAllowance(actor.callId!, 'guess', MAX_GUESSES)) throw tooManyAttempts();
+    const guess = useGuess(c);
     const found = (await records.searchPatients(query)).filter(p => nameKey(fullName(p)) === nameKey(name));
     if (found.length !== 1) {
       c.note(found.length ? 'More than one match' : 'No match');
       return { match: found.length ? 'multiple' : 'none' };
     }
     const p = found[0]!;
-    store.returnCallAllowance(actor.callId!, 'guess');
+    guess.correct();
+    guess.returnToCall();
     store.verifyCaller(actor.callId!, p.id, c.clock().getTime() + VERIFIED_MS);
     c.seen.add(p.id);
     return { match: 'one', patient: { id: p.id, firstName: p.firstName } };
@@ -46,21 +56,24 @@ async function findPatient(c: Context) {
 }
 
 async function registerPatient(c: Context) {
-  const { input, actor, store } = c;
+  const { input } = c;
   const p: NewPatient = {
     firstName: input.name('firstName', 'First name'), lastName: input.name('lastName', 'Last name'), dateOfBirth: input.birthDate(today(c)),
     healthNumber: input.healthNumber(), email: input.email(), phone: input.phone(), address: input.text('address', 'Address', 300),
   };
   // "May already be registered" reveals something too, so registering uses up the same guesses as searching.
-  if (actor.role === 'agent' && !store.useCallAllowance(actor.callId!, 'guess', MAX_GUESSES)) throw tooManyAttempts();
-  return oneAtATime('register', () => registerIfNew(c, p));
+  const guess = c.actor.role === 'agent' ? useGuess(c) : undefined, result = await oneAtATime('register', () => registerIfNew(c, p));
+  guess?.correct();
+  return result;
 }
 
 async function registerIfNew(c: Context, p: NewPatient) {
   const { input, actor, records, store } = c, { dateOfBirth } = p;
   // First names are often spelled several ways, so a birth date with the same phone or last name is enough to ask.
   const alike = await Promise.all([{ healthNumber: p.healthNumber }, { dateOfBirth, phone: p.phone }, { dateOfBirth, name: p.lastName }].map(q => records.searchPatients(q)));
-  const duplicates = [...new Map(alike.flat().map(x => [x.id, x])).values()];
+  // Searching also matches the start of a name. For the agent that would let a caller spell out a surname letter by letter.
+  const sure = (x: Patient) => actor.role !== 'agent' || x.healthNumber === p.healthNumber || phoneKey(x.phone) === phoneKey(p.phone) || nameKey(x.lastName) === nameKey(p.lastName);
+  const duplicates = [...new Map(alike.flat().filter(sure).map(x => [x.id, x])).values()];
   if (duplicates.length) {
     if (actor.role === 'agent') throw new Refusal(409, 'possible_duplicate', 'This person may already be registered. Create a callback for staff.');
     for (const d of duplicates) c.seen.add(d.id);
@@ -98,6 +111,8 @@ async function findSlots(c: Context) {
   refuseIfMessageOnly(c, patient.id);
   const fromDate = input.date('fromDate', 'From date'), days = input.get('days') ?? 7, doctorId = input.optional('doctorId', 'Doctor');
   if (typeof days !== 'number' || !Number.isInteger(days) || days < 1 || days > 31) throw new Refusal(400, 'invalid', 'Days must be 1 to 31', { field: 'days' });
+  // A search walks day by day, so an absurd date must never reach the record system.
+  if (fromDate > addDays(today(c), MAX_DAYS_AHEAD)) throw new Refusal(400, 'invalid', 'From date must be within a year', { field: 'fromDate' });
   const names = new Map((await c.records.doctors()).map(d => [d.id, d.name]));
   const slots = await c.records.findSlots({ patientId: patient.id, typeId: input.text('typeId', 'Appointment type'), fromDate, days, ...(doctorId ? { doctorId } : {}) });
   return { slots: slots.map(s => ({ ...s, doctorName: names.get(s.doctorId) })) };
@@ -156,7 +171,14 @@ async function createCallback(c: Context) {
 async function listCallbacks(c: Context) {
   const callbacks = c.store.callbacks();
   for (const b of callbacks) if (b.patientId) c.seen.add(b.patientId);
-  return { callbacks: callbacks.map(b => ({ ...b, needsReview: b.patientId !== null && c.store.needsReview(b.patientId) })) };
+  return { waiting: c.store.openCallbackCount(), callbacks: callbacks.map(b => ({ ...b, needsReview: b.patientId !== null && c.store.needsReview(b.patientId) })) };
+}
+
+async function getTranscript(c: Context) {
+  const id = c.input.text('callbackId', 'Callback'), transcript = c.store.transcript(id), patientId = c.store.callbackPatient(id);
+  if (transcript === undefined) throw new Refusal(404, 'not_found', 'Callback not found');
+  if (patientId) c.seen.add(patientId);
+  return { transcript };
 }
 
 const frontDeskStaff = (c: Clinic) => c.store.users().filter(u => u.active && (FRONT_DESK as readonly Role[]).includes(u.role));
@@ -209,6 +231,7 @@ export const tools = new Map<string, Tool>(Object.entries({
   add_note: { roles: FRONT_DESK, run: addNote },
   create_callback: { roles: WITH_AGENT, run: createCallback },
   list_callbacks: { roles: FRONT_DESK, run: listCallbacks },
+  get_transcript: { roles: FRONT_DESK, run: getTranscript },
   update_callback: { roles: FRONT_DESK, run: updateCallback },
   callback_count: { roles: FRONT_DESK, run: async c => ({ open: c.store.openCallbackCount() }) },
   patient_activity: { roles: ['manager'], run: async c => c.store.patientActivity((await patientFrom(c)).id, pageFrom(c)) },
