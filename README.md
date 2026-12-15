@@ -17,8 +17,8 @@ node --version
 ### 2. Download the project and open its folder
 
 ```bash
-git clone git@github.com:george-song-procogia/callyeah-clinic.git
-cd callyeah-clinic
+git clone git@github.com:george-song-procogia/callyeah-clinic-repo.git
+cd callyeah-clinic-repo
 ```
 
 Run every command below from inside this folder.
@@ -61,7 +61,7 @@ Press **Ctrl + C** in the window where the app is running.
 
 | What you see | What to do |
 |---|---|
-| `Could not read package.json` | You're in the wrong folder. `cd` into `callyeah-clinic` and try again. |
+| `Could not read package.json` | You're in the wrong folder. `cd` into `callyeah-clinic-repo` and try again. |
 | `Those details did not work` | Get a new code and try again. After five failed tries, wait 15 minutes. |
 | `EADDRINUSE` | The app is already running, or something else is using port 4310. Stop it first. |
 | The browser can't connect | Check that `npm start` is still running. |
