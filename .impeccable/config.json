@@ -1,0 +1,14 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "overused-font",
+        "value": "plus jakarta sans",
+        "createdAt": "2026-12-15T18:08:16.170Z",
+        "reason": "CallYeah Brand Guidelines PDF and the CHR spec set Plus Jakarta Sans as the heading font"
+      }
+    ]
+  }
+}

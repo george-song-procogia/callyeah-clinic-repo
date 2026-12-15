@@ -27,18 +27,19 @@ const stepOf = (at: Date) => Math.floor(at.getTime() / 1000 / STEP_SECONDS);
 // Checked when the username is unknown, so the reply takes as long as for a real account.
 const decoy = hashPassword(randomBytes(16).toString('hex'));
 
-/** Returns a session token, or undefined. Callers must not reveal which check failed. */
-export async function signIn(store: ClinicStore, now: Date, username: string, password: string, code: string) {
+/** Returns a token when every check passes. `userId` is for the log only: callers must not reveal it, or which check failed. */
+export async function signIn(store: ClinicStore, now: Date, username: string, password: string, code: string): Promise<{ userId?: string; token?: string }> {
   const user = store.credentials(username);
   const passwordOk = await passwordMatches(password, user?.passwordHash ?? await decoy);
   // Read again: failures from parallel attempts may have paused the account while the password was being checked.
   const current = store.credentials(username);
-  if (!user || !current || current.pausedUntil > now.getTime()) return undefined;
+  if (!user || !current) return {};
+  if (current.pausedUntil > now.getTime()) return { userId: user.id };
   const offset = [0, -1, 1].find(o => sameText(totp(user.totpSecret, now, o), code));
   if (passwordOk && offset !== undefined && store.useCode(user.id, stepOf(now) + offset))
     return { token: store.openSession(user.id, now.getTime()), userId: user.id };
   store.recordFailure(user.id, MAX_FAILURES, now.getTime() + PAUSE_MS);
-  return undefined;
+  return { userId: user.id };
 }
 function sameText(a: string, b: string) {
   const x = Buffer.from(a), y = Buffer.from(b);

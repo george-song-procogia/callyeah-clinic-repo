@@ -70,7 +70,7 @@ test('B2: for a message-only patient the agent can only take a message, and neve
     if (r !== status) assert.equal(r.body.error.code, 'message_only');
     assert.doesNotMatch(JSON.stringify(r.body), /shout|conduct|flag|B2/i);
   }
-  assert.equal((await c.agent('create_callback', { ...who, callerName: 'Shirin', phone: SHIRIN.phone, summary: 'Wants a visit', transcript: '' })).status, 200);
+  assert.equal((await c.agent('create_callback', { ...who, callerName: 'Shirin', phone: SHIRIN.phone, summary: 'Wants a visit', transcript: 'Caller: hello' })).status, 200);
   assert.deepEqual((await c.book(c.moa)).body.error.rules.map((r: any) => r.rule), ['B2']);
   assert.equal((await c.book(c.moa, { overrideReason: 'Manager agreed' })).status, 200);
 });
@@ -166,7 +166,7 @@ test('cancelling needs a reason, opens the time and records who and why', async 
 test('nobody can change an appointment through a different patient', async t => {
   const c = await setup(t);
   const appointmentId = (await c.book(c.moa)).body.appointment.id;
-  const other = (await c.moa('register_patient', { ...SHIRIN, firstName: 'Ali', healthNumber: '9000000002' })).body.patient.id;
+  const other = (await c.moa('register_patient', { ...SHIRIN, firstName: 'Ali', healthNumber: '9000000002', confirmNotDuplicate: true })).body.patient.id;
   assert.equal((await c.moa('cancel', { patientId: other, appointmentId, reason: 'x' })).status, 404);
   const offer = (await c.slots(c.moa))[0].offer;
   assert.equal((await c.moa('book', { patientId: other, typeId: 'visit', tags: ['Phone'], offer })).body.error.code, 'invalid_offer');

@@ -3,6 +3,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 
 export type Role = 'moa' | 'manager' | 'doctor' | 'administrator' | 'agent';
 export type Actor = { id: string; name: string; role: Role; /** Set for the voice agent: one value per phone call. */ callId?: string };
+const LOG_PAGE = 200, FINISHED_SHOWN = 50;
 type Row = Record<string, unknown>;
 export type LogEntry = { at: number; userId: string; action: string; outcome: string; patientId?: string; detail?: string; callId?: string };
 export const FLAG_KINDS = ['unpaid_balance', 'message_only', 'other'] as const;
@@ -32,6 +33,7 @@ export class ClinicStore {
         paused_until INTEGER NOT NULL DEFAULT 0, key_digest TEXT UNIQUE) STRICT;
       CREATE TABLE IF NOT EXISTS session (digest TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES user, started INTEGER NOT NULL, seen INTEGER NOT NULL) STRICT;
       CREATE TABLE IF NOT EXISTS verified_caller (call_id TEXT NOT NULL, patient_id TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY (call_id, patient_id)) STRICT;
+      CREATE TABLE IF NOT EXISTS call_count (call_id TEXT NOT NULL, what TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (call_id, what)) STRICT;
       CREATE TABLE IF NOT EXISTS needs_review (patient_id TEXT PRIMARY KEY) STRICT;
       CREATE TABLE IF NOT EXISTS tag (name TEXT PRIMARY KEY) STRICT;
       CREATE TABLE IF NOT EXISTS flag (id TEXT PRIMARY KEY, patient_id TEXT NOT NULL, kind TEXT NOT NULL, note TEXT NOT NULL) STRICT;
@@ -44,7 +46,6 @@ export class ClinicStore {
       CREATE TABLE IF NOT EXISTS log (
         id INTEGER PRIMARY KEY, at INTEGER NOT NULL, user_id TEXT NOT NULL, action TEXT NOT NULL,
         outcome TEXT NOT NULL, patient_id TEXT, detail TEXT, call_id TEXT) STRICT;
-      CREATE INDEX IF NOT EXISTS log_call ON log (call_id) WHERE call_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS log_patient ON log (patient_id, id);
       CREATE TRIGGER IF NOT EXISTS log_no_update BEFORE UPDATE ON log BEGIN SELECT RAISE(ABORT, 'the activity log is append-only'); END;
       CREATE TRIGGER IF NOT EXISTS log_no_delete BEFORE DELETE ON log BEGIN SELECT RAISE(ABORT, 'the activity log is append-only'); END;
@@ -109,6 +110,12 @@ export class ClinicStore {
     return this.#all('SELECT 1 FROM verified_caller WHERE call_id = ? AND patient_id = ? AND expires > ?', callId, patientId, now).length === 1;
   }
 
+  /** Counts one use of something limited per phone call. False means the limit was already reached. */
+  useCallAllowance(callId: string, what: 'guess' | 'callback', max: number) {
+    return this.#run('INSERT INTO call_count VALUES (?, ?, 1) ON CONFLICT (call_id, what) DO UPDATE SET n = n + 1 WHERE n < ?', callId, what, max) === 1;
+  }
+  returnCallAllowance(callId: string, what: 'guess' | 'callback') { this.#run('UPDATE call_count SET n = n - 1 WHERE call_id = ? AND what = ?', callId, what); }
+
   setNeedsReview(patientId: string, needed: boolean) {
     this.#run(needed ? 'INSERT OR IGNORE INTO needs_review VALUES (?)' : 'DELETE FROM needs_review WHERE patient_id = ?', patientId);
   }
@@ -160,32 +167,41 @@ export class ClinicStore {
       id, c.at, c.callerName, c.phone, c.summary, c.transcript, c.patientId ?? null);
     return id;
   }
-  /** Unfinished callbacks oldest first, then the latest finished ones. */
+  /** Every unfinished callback, oldest first, then the latest finished ones. */
   callbacks() {
-    return this.#all(`SELECT c.*, u.name AS owner_name FROM callback c LEFT JOIN user u ON u.id = c.owner_id
-      ORDER BY c.status = 'done', CASE WHEN c.status = 'done' THEN -c.at ELSE c.at END LIMIT 200`).map(r => ({
+    const select = 'SELECT c.*, u.name AS owner_name FROM callback c LEFT JOIN user u ON u.id = c.owner_id';
+    return [...this.#all(`${select} WHERE c.status <> 'done' ORDER BY c.at`),
+      ...this.#all(`${select} WHERE c.status = 'done' ORDER BY c.at DESC LIMIT ${FINISHED_SHOWN}`)].map(r => ({
       id: String(r.id), at: Number(r.at), callerName: String(r.caller_name), phone: String(r.phone), summary: String(r.summary), transcript: String(r.transcript),
       patientId: r.patient_id == null ? null : String(r.patient_id), status: r.status as CallbackStatus,
       owner: r.owner_id == null ? null : { id: String(r.owner_id), name: String(r.owner_name) },
     }));
   }
   openCallbackCount() { return Number(this.#all(`SELECT count(*) AS n FROM callback WHERE status <> 'done'`)[0]!.n); }
+  callbackPatient(id: string) {
+    const r = this.#all('SELECT patient_id FROM callback WHERE id = ?', id)[0];
+    return r?.patient_id == null ? undefined : String(r.patient_id);
+  }
   updateCallback(id: string, status: CallbackStatus, ownerId: string | null) {
     return this.#run('UPDATE callback SET status = ?, owner_id = ? WHERE id = ?', status, ownerId, id) === 1;
   }
 
   // Activity log
-  failedLookups(callId: string) {
-    return Number(this.#all(`SELECT count(*) AS n FROM log WHERE call_id = ? AND action = 'find_patient' AND detail = 'No match'`, callId)[0]!.n);
-  }
   log(e: LogEntry) {
     this.#run('INSERT INTO log (at, user_id, action, outcome, patient_id, detail, call_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
       e.at, e.userId, e.action, e.outcome, e.patientId ?? null, e.detail ?? null, e.callId ?? null);
   }
-  patientActivity(patientId: string) {
-    return this.#all(`SELECT l.at, l.action, l.outcome, l.detail, u.name AS who FROM log l LEFT JOIN user u ON u.id = l.user_id
-      WHERE l.patient_id = ? ORDER BY l.id DESC LIMIT 200`, patientId)
-      .map(r => ({ at: Number(r.at), who: String(r.who ?? 'Unknown'), action: String(r.action), outcome: String(r.outcome), detail: r.detail == null ? '' : String(r.detail) }));
+  /** Newest first. Pass the returned `next` back as `before` to reach older entries. */
+  patientActivity(patientId: string, before = Number.MAX_SAFE_INTEGER) { return this.#activity('l.patient_id = ?', patientId, before); }
+  signInActivity(before = Number.MAX_SAFE_INTEGER) { return this.#activity(`l.action IN ('sign_in', 'sign_out') AND ? = ''`, '', before); }
+  #activity(where: string, value: string, before: number) {
+    const rows = this.#all(`SELECT l.id, l.at, l.action, l.outcome, l.detail, u.name AS who FROM log l LEFT JOIN user u ON u.id = l.user_id
+      WHERE ${where} AND l.id < ? ORDER BY l.id DESC LIMIT ${LOG_PAGE + 1}`, value, before);
+    const page = rows.slice(0, LOG_PAGE);
+    return {
+      next: rows.length > LOG_PAGE ? Number(page.at(-1)!.id) : null,
+      activity: page.map(r => ({ at: Number(r.at), who: String(r.who ?? 'Unknown'), action: String(r.action), outcome: String(r.outcome), detail: r.detail == null ? '' : String(r.detail) })),
+    };
   }
 
   #all(sql: string, ...v: (string | number | null | Uint8Array)[]): Row[] { return this.#db.prepare(sql).all(...v) as Row[]; }

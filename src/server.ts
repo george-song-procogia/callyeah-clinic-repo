@@ -3,11 +3,13 @@ import { readFileSync } from 'node:fs';
 import { signIn } from './auth.ts';
 import type { Actor } from './clinic-store.ts';
 import { Input, Refusal } from './input.ts';
-import { runTool, type Clinic } from './tools.ts';
+import type { Clinic } from './context.ts';
+import { runTool } from './tools.ts';
 
-export type ServerConfig = Clinic & { /** The exact address staff open, such as https://clinic.example. */ publicOrigin: string };
+export type ServerConfig = Clinic & { /** The exact address staff open, such as https://clinic.example. */ publicOrigin: string;
+  /** True only behind a proxy that sets X-Forwarded-For itself. */ trustProxy: boolean };
 const MAX_BODY = 256 * 1024, IDLE_MS = 15 * 60_000, SESSION_MS = 12 * 3_600_000;
-const COOKIE = 'clinic_session', WINDOW_MS = 60_000, SIGN_INS_PER_WINDOW = 30, CALLS_PER_WINDOW = 600;
+const COOKIE = 'clinic_session', WINDOW_MS = 60_000, SIGN_INS_PER_ADDRESS = 30, SIGN_INS_PER_WINDOW = 600, CALLS_PER_WINDOW = 600;
 
 const files = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']], ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
@@ -24,7 +26,7 @@ export function createClinicServer(config: ServerConfig) {
   const origin = new URL(config.publicOrigin), secure = origin.protocol === 'https:';
   const counts = new Map<string, number>();
   let windowStart = 0;
-  /** Counts every request against its user, or every sign-in together, per minute. */
+  /** Allows `max` requests a minute for each key. */
   const limit = (key: string, max: number) => {
     const now = Date.now();
     if (now - windowStart > WINDOW_MS) { counts.clear(); windowStart = now; }
@@ -52,17 +54,20 @@ export function createClinicServer(config: ServerConfig) {
     if (!bearer && req.headers.origin !== origin.origin) throw new Refusal(403, 'wrong_origin', 'Request came from another site');
 
     if (path === '/api/sign-in') {
+      limit(`sign-in from ${addressOf(req)}`, SIGN_INS_PER_ADDRESS);
       limit('sign-in', SIGN_INS_PER_WINDOW);
       const input = new Input(await readJson(req));
       const session = await signIn(config.store, now, input.text('username', 'Username'), input.text('password', 'Password', 200), input.text('code', 'Code', 10));
-      config.store.log({ at: now.getTime(), userId: session?.userId ?? 'unknown', action: 'sign_in', outcome: session ? 'ok' : 'refused' });
-      if (!session) throw new Refusal(401, 'sign_in_failed', 'Those details did not work. After several failed tries, wait 15 minutes.');
+      config.store.log({ at: now.getTime(), userId: session.userId ?? 'unknown', action: 'sign_in', outcome: session.token ? 'ok' : 'refused' });
+      if (!session.token) throw new Refusal(401, 'sign_in_failed', 'Those details did not work. After several failed tries, wait 15 minutes.');
       res.setHeader('set-cookie', cookie(session.token, SESSION_MS / 1000));
       return json(res, 200, {});
     }
     const token = req.headers.cookie?.split(/;\s*/).find(c => c.startsWith(`${COOKIE}=`))?.slice(COOKIE.length + 1);
     if (path === '/api/sign-out') {
+      const who = token && config.store.actorForSession(token, now.getTime(), IDLE_MS, SESSION_MS, false);
       if (token) config.store.closeSession(token);
+      if (who) config.store.log({ at: now.getTime(), userId: who.id, action: 'sign_out', outcome: 'ok' });
       res.setHeader('set-cookie', cookie('', 0));
       return json(res, 200, {});
     }
@@ -75,6 +80,10 @@ export function createClinicServer(config: ServerConfig) {
     if (!tool) throw new Refusal(404, 'not_found', 'Not found');
     json(res, 200, await runTool(config, actor, tool, await readJson(req)));
   }
+
+  /** The proxy appends the address it saw, so only the last entry can be trusted. */
+  const addressOf = (req: IncomingMessage) =>
+    (config.trustProxy && String(req.headers['x-forwarded-for'] ?? '').split(',').at(-1)!.trim()) || req.socket.remoteAddress;
 
   function agentActor(key: string, callId: string | string[] | undefined): Actor | undefined {
     const actor = config.store.actorForKey(key);

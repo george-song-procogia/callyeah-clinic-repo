@@ -8,5 +8,5 @@ if (protocol !== 'https:' && hostname !== 'localhost') throw new Error('CLINIC_O
 
 const questionnaireUrl = process.env.CLINIC_QUESTIONNAIRE_URL ?? 'https://clinic.example/new-patients';
 // Always loopback: anything beyond this machine goes through a proxy that handles TLS.
-createClinicServer({ ...openData(), clock, timeZone, publicOrigin: origin, questionnaireUrl })
+createClinicServer({ ...openData(), clock, timeZone, publicOrigin: origin, questionnaireUrl, trustProxy: process.env.CLINIC_TRUST_PROXY === '1' })
   .listen(port, '127.0.0.1', () => console.log(`CallYeah Clinic (synthetic data) is at ${origin}`));

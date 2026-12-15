@@ -96,7 +96,7 @@ test('callbacks reach the inbox and can be assigned and finished', async t => {
   assert.equal((await moa('update_callback', { callbackId: cb.id, status: 'in_progress', ownerId: 'administrator' })).status, 400);
   await moa('update_callback', { callbackId: cb.id, status: 'done', ownerId: 'moa' });
   assert.equal((await moa('callback_count')).body.open, 0);
-  assert.equal((await agent('create_callback', { callerName: 'Ali', phone: '604-555-0102', summary: 'x', transcript: '', patientId: 'guess' })).status, 403);
+  assert.equal((await agent('create_callback', { callerName: 'Ali', phone: '604-555-0102', summary: 'x', transcript: 'Caller: hello', patientId: 'guess' })).status, 403);
 });
 
 test('checking the inbox count in the background does not keep a session alive', async t => {

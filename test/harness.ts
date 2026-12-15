@@ -16,7 +16,7 @@ const SECRET = Buffer.from('12345678901234567890');
 export type Reply = { status: number; body: any; headers: Headers };
 export type Call = (tool: string, body?: unknown) => Promise<Reply>;
 
-export async function startClinic(t: TestContext, opts: { at?: string; wrap?: (r: RecordSystem) => RecordSystem } = {}) {
+export async function startClinic(t: TestContext, opts: { at?: string; wrap?: (r: RecordSystem) => RecordSystem; trustProxy?: boolean } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'clinic-'));
   let now = new Date(opts.at ?? '2030-01-06T20:00:00Z');
   const clock = () => now;
@@ -31,7 +31,7 @@ export async function startClinic(t: TestContext, opts: { at?: string; wrap?: (r
     store.addUser({ id: role, username: role, name: `The ${role}`, role, passwordHash: await hashPassword(PASSWORD), totpSecret: SECRET });
   const agentKey = store.addAgent({ id: 'agent', name: 'Voice agent' });
   const server = createClinicServer({ store, records: opts.wrap ? opts.wrap(records) : records, clock, publicOrigin: ORIGIN, timeZone: 'America/Vancouver',
-    questionnaireUrl: 'https://clinic.example/new-patients' });
+    trustProxy: opts.trustProxy ?? false, questionnaireUrl: 'https://clinic.example/new-patients' });
   await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
   t.after(() => { server.closeAllConnections(); server.close(); });
   const port = (server.address() as AddressInfo).port;
@@ -66,3 +66,7 @@ export const SHIRIN = {
   firstName: 'Shirin', lastName: 'Ahmadi', dateOfBirth: '1984-03-09', healthNumber: '9000000001',
   email: 'shirin@example.test', phone: '604-555-0101', address: '1 Sample St, Vancouver BC V5K 0A1',
 };
+
+/** A record system that answers slowly, so overlapping requests really do overlap. */
+export const slow = (r: RecordSystem) => new Proxy(r, { get: (o: any, k) => typeof o[k] !== 'function' ? o[k]
+  : async (...args: unknown[]) => { await new Promise(done => setTimeout(done, 10)); return o[k](...args); } });

@@ -4,7 +4,7 @@ import type {
   Appointment, AppointmentType, Block, BookResult, DaySchedule, Doctor, NewPatient, Patient, PatientQuery, RecordSystem, Slot,
 } from './record-system.ts';
 import { addDays, addMinutes, localNow, weekday } from './time.ts';
-import { digits, nameKey, phoneKey } from './text.ts';
+import { digits, fullName, nameKey, phoneKey } from './text.ts';
 
 const OFFER_MINUTES = 10;
 const GRID_MINUTES = 15;
@@ -71,7 +71,7 @@ export class SyntheticRecordSystem implements RecordSystem {
   async createPatient(input: NewPatient): Promise<Patient> {
     const id = randomUUID();
     this.#db.prepare('INSERT INTO patient VALUES (?, ?, ?, ?, ?, ?)').run(
-      id, JSON.stringify(input), nameKey(`${input.firstName} ${input.lastName}`), phoneKey(input.phone),
+      id, JSON.stringify(input), nameKey(fullName(input)), phoneKey(input.phone),
       digits(input.healthNumber), input.dateOfBirth);
     return { ...input, id };
   }

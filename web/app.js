@@ -35,17 +35,17 @@ const time = s => fmt(s, { hour: 'numeric', minute: '2-digit' });
 const longDate = s => fmt(s, { weekday: 'long', month: 'long', day: 'numeric' });
 const shortDate = s => fmt(s, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
 const birthDate = s => fmt(s, { year: 'numeric', month: 'short', day: 'numeric' });
-const moment = ms => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Vancouver', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }).format(ms);
+const moment = ms => new Intl.DateTimeFormat('en-CA', { timeZone: options.timeZone, month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }).format(ms);
 const minutes = s => Number(s.slice(11, 13)) * 60 + Number(s.slice(14, 16));
 const addDays = (d, n) => new Date(asUtc(d).getTime() + n * 864e5).toISOString().slice(0, 10);
 const money = cents => new Intl.NumberFormat('en-CA', { style: 'currency', currency: 'CAD' }).format(cents / 100);
 const clinicNow = () => {
-  const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Vancouver', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date()).map(x => [x.type, x.value]));
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: options.timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date()).map(x => [x.type, x.value]));
   return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}`;
 };
 const fullName = p => `${p.firstName} ${p.lastName}`;
 const FLAGS = { unpaid_balance: 'Unpaid balance', message_only: 'Message only', other: 'Note' };
-const STATUS = { open: 'Open', in_progress: 'In progress', done: 'Done' };
+const STATUS = { open: 'Open', in_progress: 'In progress', done: 'Done', booked: 'Booked', cancelled: 'Cancelled' };
 
 let ids = 0;
 function field(label, control, hint) {
@@ -144,7 +144,7 @@ async function start() {
   if (me.role === 'administrator') {
     document.title = 'CallYeah Clinic';
     return app.replaceChildren(h('header', { class: 'top' }, logo, h('nav'), who),
-      h('main', { class: 'stack' }, h('h1', {}, 'This app is for the front desk'), h('p', {}, 'Administrator accounts can’t open patient information, so there is nothing here for you. Manage users in the record system.')));
+      h('main', { class: 'stack' }, h('h1', {}, 'This app is for the front desk'), h('p', {}, 'Administrator accounts can’t open patient information, so there is nothing here for you. Managing users isn’t in this app yet.')));
   }
   options = await call('options');
   const nav = (href, label, screens, extra) => h('a', { href, 'data-for': screens }, label, extra);
@@ -184,7 +184,7 @@ async function dayScreen(date = clinicNow().slice(0, 10)) {
     return h('section', { class: 'column', 'aria-label': d.name }, h('h2', {}, d.name, !open.length && h('span', { class: 'muted' }, ' (not in)')), lane(free,
       blocks.map(b => h('div', { class: 'blocked', style: place(b) }, h('span', {}, b.reason))),
       visits.map(v => h('a', { class: 'visit', href: link('patient', v.patientId), style: place(v), title: `${time(v.start)} to ${time(v.end)}` },
-        h('div', {}, h('strong', {}, v.patientName), ` ${time(v.start)}`), h('div', {}, [v.typeName, ...(v.tags.length ? v.tags : ['No tag'])].join(', ')))),
+        h('div', {}, h('strong', {}, v.patientName), ` ${time(v.start)}`), h('div', {}, [STATUS[v.status], v.typeName, ...(v.tags.length ? v.tags : ['No tag'])].join(', ')))),
       now.startsWith(date) && minutes(now) > first && minutes(now) < last && h('div', { class: 'now', style: { top: px(minutes(now) - first) } })));
   });
   return [h('div', {}, bar, h('div', { class: 'day' }, h('div', { class: 'times', 'aria-hidden': 'true' }, h('h2'), lane(hours)), h('div', { class: 'columns' }, columns)))];
@@ -199,9 +199,10 @@ function readSearch(text) {
   return [{ name: text }];
 }
 const bookingContext = params => ({ doctor: params.get('doctor'), at: params.get('at') });
+const toCheck = x => x.needsReview && h('span', { class: 'tag info' }, 'Needs checking');
 function patientTable(patients, params) {
   return h('div', { class: 'panel scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ['Name', 'Date of birth', 'Phone', 'Health number', ''].map(x => h('th', { scope: 'col' }, x)))),
-    h('tbody', {}, patients.map(p => h('tr', {}, h('td', {}, h('a', { href: link('patient', p.id) }, fullName(p))), h('td', {}, birthDate(p.dateOfBirth)), h('td', { class: 'num' }, p.phone), h('td', { class: 'num' }, p.healthNumber),
+    h('tbody', {}, patients.map(p => h('tr', {}, h('td', {}, h('div', { class: 'row' }, h('a', { href: link('patient', p.id) }, fullName(p)), toCheck(p))), h('td', {}, birthDate(p.dateOfBirth)), h('td', { class: 'num' }, p.phone), h('td', { class: 'num' }, p.healthNumber),
       h('td', {}, h('a', { class: 'button', href: link('book', p.id, bookingContext(params)), 'aria-label': `Book for ${fullName(p)}, born ${birthDate(p.dateOfBirth)}` }, 'Book')))))));
 }
 async function patientsScreen(_, params) {
@@ -273,18 +274,19 @@ async function patientScreen(patientId) {
 
 // 5. Booking, and moving a booking
 async function bookScreen(patientId, params) {
-  const { patient, flags, appointments } = await call('get_patient', { patientId }), moving = params.get('move') && appointments.find(a => a.id === params.get('move'));
+  const { patient, needsReview, flags, appointments } = await call('get_patient', { patientId }), moving = params.get('move') && appointments.find(a => a.id === params.get('move'));
   if (params.get('move') && !moving) throw new ApiError(404, { message: 'That appointment was not found.' });
   const at = params.get('at'), typeSelect = h('select', { name: 'typeId' }, options.types.map(t => h('option', { value: t.id }, `${t.name} (${t.minutes} min)`)));
   const doctorSelect = h('select', { name: 'doctorId' }, h('option', { value: '' }, 'Any doctor'), options.doctors.map(d => h('option', { value: d.id, selected: d.id === (moving?.doctorId ?? params.get('doctor')) }, d.name)));
-  const from = h('input', { type: 'date', name: 'fromDate', min: options.today, value: at?.slice(0, 10) ?? options.today }), slotBox = h('div', { class: 'slots' }), rules = h('div', { class: 'stack' }), fee = h('div');
+  const from = h('input', { type: 'date', name: 'fromDate', min: clinicNow().slice(0, 10), value: at?.slice(0, 10) ?? clinicNow().slice(0, 10) }), slotBox = h('div', { class: 'slots' }), rules = h('div', { class: 'stack' }), fee = h('div');
   const type = () => options.types.find(t => t.id === (moving?.typeId ?? typeSelect.value));
+  const needsTags = !moving || !moving.tags.length;
   let search = 0;
   async function loadSlots() {
     const mine = ++search;
     slotBox.replaceChildren(h('p', { class: 'muted' }, 'Looking for open times'));
     let slots;
-    try { ({ slots } = await call('find_slots', { patientId, typeId: type().id, fromDate: from.value || options.today, days: 7, doctorId: doctorSelect.value })); }
+    try { ({ slots } = await call('find_slots', { patientId, typeId: type().id, fromDate: from.value || clinicNow().slice(0, 10), days: 7, doctorId: doctorSelect.value })); }
     catch (err) { if (mine === search) slotBox.replaceChildren(h('p', { class: 'error', role: 'alert' }, err.message)); return; }
     if (mine !== search) return;
     if (!slots.length) return slotBox.replaceChildren(h('p', {}, 'No open times in these 7 days. Try a later date or another doctor.'));
@@ -306,14 +308,14 @@ async function bookScreen(patientId, params) {
 
   const submit = form({ class: 'two' }, [
     h('div', { class: 'panel stack' }, h('div', { class: 'form-grid' }, !moving && field('Appointment type', typeSelect), field('Doctor', doctorSelect), field('From', from)), h('fieldset', {}, h('legend', {}, 'Open times'), slotBox)),
-    h('div', { class: 'panel stack' }, h('dl', { class: 'facts' }, h('dt', {}, 'Patient'), h('dd', {}, fullName(patient)), h('dt', {}, 'Born'), h('dd', {}, birthDate(patient.dateOfBirth)), h('dt', {}, 'Phone'), h('dd', { class: 'num' }, patient.phone)),
-      rules, !moving && h('fieldset', {}, h('legend', {}, 'Tags ', h('span', { class: 'hint' }, 'Choose at least one')), h('div', { class: 'chips' }, options.tags.map(t => h('label', { class: 'chip' }, h('input', { type: 'checkbox', name: 'tags', value: t }), h('span', {}, t))))),
+    h('div', { class: 'panel stack' }, h('dl', { class: 'facts' }, h('dt', {}, 'Patient'), h('dd', { class: 'row' }, fullName(patient), toCheck({ needsReview })), h('dt', {}, 'Born'), h('dd', {}, birthDate(patient.dateOfBirth)), h('dt', {}, 'Phone'), h('dd', { class: 'num' }, patient.phone)),
+      rules, needsTags && h('fieldset', {}, h('legend', {}, 'Tags ', h('span', { class: 'hint' }, 'Choose at least one')), h('div', { class: 'chips' }, options.tags.map(t => h('label', { class: 'chip' }, h('input', { type: 'checkbox', name: 'tags', value: t }), h('span', {}, t))))),
       fee, h('button', { class: 'primary' }, moving ? 'Move appointment' : 'Book appointment')),
   ], async (data, el) => {
     if (!data.offer) throw new ApiError(400, { message: 'Choose an open time.' });
     const body = { patientId, offer: data.offer, overrideReason: data.overrideReason };
     try {
-      const done = moving ? await call('reschedule', { ...body, appointmentId: moving.id })
+      const done = moving ? await call('reschedule', { ...body, appointmentId: moving.id, tags: new FormData(el).getAll('tags') })
         : await call('book', { ...body, typeId: type().id, tags: new FormData(el).getAll('tags'), feeConfirmed: data.feeConfirmed === 'on' });
       const { start, doctorName } = done.appointment;
       toast(done.oldTimeReleased === false ? 'Moved, but the old time is still held. A callback was added so someone can cancel it.' : `${moving ? 'Moved to' : 'Booked'} ${shortDate(start)}, ${time(start)} with ${doctorName}`);
@@ -334,7 +336,7 @@ async function callbacksScreen() {
   refreshCount();
   const card = c => {
     const owner = h('select', {}, h('option', { value: '' }, 'Nobody'), options.staff.map(s => h('option', { value: s.id, selected: s.id === c.owner?.id }, s.name)));
-    const status = h('select', {}, Object.entries(STATUS).map(([k, v]) => h('option', { value: k, selected: k === c.status }, v)));
+    const status = h('select', {}, ['open', 'in_progress', 'done'].map(k => [k, STATUS[k]]).map(([k, v]) => h('option', { value: k, selected: k === c.status }, v)));
     const save = async () => {
       try { await call('update_callback', { callbackId: c.id, status: status.value, ownerId: owner.value }); await reload('Callback updated'); }
       catch (err) { toast(err.message); }
@@ -342,7 +344,7 @@ async function callbacksScreen() {
     for (const x of [owner, status]) x.addEventListener('change', save);
     return h('article', { class: 'panel two' }, h('div', { class: 'stack' },
       h('div', {}, h('div', { class: 'row' }, h('h2', {}, c.callerName), h('span', { class: `tag ${{ open: 'warn', in_progress: 'info', done: 'ok' }[c.status]}` }, STATUS[c.status])), h('p', { class: 'muted' }, moment(c.at), ' · ', h('a', { href: `tel:${c.phone.replace(/[^\d+]/g, '')}`, class: 'num' }, c.phone))),
-      h('p', { class: 'prose' }, c.summary), c.transcript && h('details', {}, h('summary', {}, 'Transcript'), h('p', { class: 'prose' }, c.transcript)), c.patientId && h('p', {}, h('a', { href: link('patient', c.patientId) }, 'Open patient'))),
+      h('p', { class: 'prose' }, c.summary), c.transcript && h('details', {}, h('summary', {}, 'Transcript'), h('p', { class: 'prose' }, c.transcript)), c.patientId && h('p', {}, h('a', { href: link('patient', c.patientId) }, 'Open patient'), ' ', toCheck(c))),
     h('div', { class: 'form-grid' }, field('Owner', owner), field('Status', status)));
   };
   const done = callbacks.filter(c => c.status === 'done'), todo = callbacks.filter(c => c.status !== 'done');

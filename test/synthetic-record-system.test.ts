@@ -13,7 +13,7 @@ recordSystemContract('Synthetic record system', async () => {
   system.addAppointmentType({ id: 'visit', name: 'Visit', minutes: 15 });
   system.addBlock({ doctorId: 'd1', start: '2030-01-07T10:00', end: '2030-01-07T10:30', reason: 'Meeting' });
   return {
-    system, second: new SyntheticRecordSystem(options), workday: '2030-01-07', dayOff: '2030-01-08', doctorId: 'd1', typeId: 'visit',
+    system, second: new SyntheticRecordSystem(options), workday: '2030-01-07', dayOff: '2030-01-08', typeId: 'visit',
     advance: m => { now = new Date(now.getTime() + m * 60_000); },
   };
 });

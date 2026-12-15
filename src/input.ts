@@ -23,6 +23,12 @@ export class Input {
     if (v.length > max) throw bad(field, `${label} must be ${max} characters or fewer`);
     return v.trim();
   }
+  /** A person's name: without at least one letter it would match anyone. */
+  name(field: string, label: string) {
+    const v = this.text(field, label);
+    if (!/\p{L}/u.test(v)) throw bad(field, `${label} must contain a letter`);
+    return v;
+  }
   optional(field: string, label: string, max = 100) { return this.has(field) ? this.text(field, label, max) : undefined; }
   flag(field: string) { return this.get(field) === true; }
   date(field: string, label: string) {

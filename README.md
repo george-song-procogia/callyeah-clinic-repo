@@ -23,6 +23,7 @@ Usernames and passwords are in `data/dev-credentials.json`. To start again, stop
 | `src/record-system.ts` | The interface any record system must provide |
 | `src/synthetic-record-system.ts` | Made-up stand-in for CARLOS |
 | `src/tools.ts` | Every tool, and which roles may use it |
+| `src/context.ts` | What every tool is given, and the check that the agent has identified its caller |
 | `src/booking.ts` | Rules B1 to B5, booking, moving and cancelling |
 | `src/clinic-store.ts` | Users, flags, notes, tags, callbacks and the activity log |
 | `src/server.ts`, `src/auth.ts` | Web server, sessions and sign-in |
@@ -43,8 +44,18 @@ Tools: `options`, `find_patient`, `register_patient`, `get_booking_status`, `fin
 - `upcoming_appointments` is an extra tool. Without it the agent cannot tell which appointment to move or cancel.
 - B1, B2 and B4 can be overridden with a reason. B3 (tag) and B5 (fee stated) cannot; they only need to be filled in.
 - B1 and B2 also apply when moving an appointment. A caller with an unpaid balance can still cancel by phone.
-- A caller gets five wrong identity guesses per call.
+- A caller gets five identity guesses per call, and registering uses the same five. One call can leave five callbacks.
+- The same birth date with the same phone or last name counts as a possible duplicate. Staff can confirm it's someone else. The agent can't.
+- Someone the agent registers can hold one phone booking until staff mark them as checked.
+- `patient_activity` (managers) and `sign_in_activity` (administrators) read the activity log. Neither has a screen.
+- Registration needs an email and a 10-digit BC health number. Confirm with the clinic, because this stops visitors from other provinces.
+
+## Not built yet
+
+- Editing doctor schedules, adding users and editing tags. The permissions table in the spec covers all three.
+- The connections to CARLOS and TELUS, and the voice agent itself, including its 9-1-1 wording.
+- The Plus Jakarta Sans font file. Headings show in Arial where the font isn't installed.
 
 ## Before real data
 
-Not done, and needed first: TLS in front of the service, encrypted disks and backups, per-address sign-in limits at the proxy, single sign-on or a managed way to add users, and an outside security review.
+Not done, and needed first: TLS in front of the service (set `CLINIC_TRUST_PROXY=1` if that proxy sets `X-Forwarded-For`), encrypted disks and backups, alerts when an account is paused after failed sign-ins, single sign-on or a managed way to add users, and an outside security review.

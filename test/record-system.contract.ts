@@ -5,7 +5,7 @@ import type { RecordSystem } from '../src/record-system.ts';
 /** What the harness must set up: one doctor working 09:00-12:00 on `workday` with 10:00-10:30 blocked, one 15-minute type. */
 export type Fixture = {
   system: RecordSystem; /** A second, independent connection to the same data. */ second: RecordSystem;
-  workday: string; dayOff: string; doctorId: string; typeId: string; advance(minutes: number): void;
+  workday: string; dayOff: string; typeId: string; advance(minutes: number): void;
 };
 const person = (n: number) => ({
   firstName: 'Test', lastName: `Person${n}`, dateOfBirth: '1980-02-03', healthNumber: `900000000${n % 10}`,

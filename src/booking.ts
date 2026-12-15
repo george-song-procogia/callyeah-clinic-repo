@@ -1,8 +1,8 @@
 import { setTimeout as wait } from 'node:timers/promises';
-import type { Appointment, AppointmentType } from './record-system.ts';
-import type { Clinic, Context } from './tools.ts';
-import { patientFrom } from './tools.ts';
+import type { Appointment, AppointmentType, Patient } from './record-system.ts';
+import { oneAtATime, patientFrom, type Clinic, type Context } from './context.ts';
 import { Refusal } from './input.ts';
+import { fullName } from './text.ts';
 import { localNow } from './time.ts';
 
 const RELEASE_DELAYS_MS = [0, 100, 400];
@@ -49,39 +49,54 @@ export async function book(c: Context) {
   if (!type) throw new Refusal(400, 'invalid', 'Unknown appointment type', { field: 'typeId' });
   const overrideReason = checkOverridableRules(c, patient.id, type);
 
-  const approved = store.tags(), given = input.get('tags'); // B3
-  if (!Array.isArray(given) || !given.length || !given.every(t => approved.includes(t)))
-    throw new Refusal(409, 'tag_required', 'Choose at least one tag from the list', { field: 'tags', tags: approved });
+  const tags = tagsFrom(c);
   const feeConfirmed = input.flag('feeConfirmed'); // B5
   if (type.feeCents && !feeConfirmed)
     throw new Refusal(409, 'fee_not_confirmed', 'State the fee and get a yes before booking', { field: 'feeConfirmed', feeCents: type.feeCents });
 
-  const appointment = await claim(c, patient.id, typeId);
-  store.saveBooking(appointment.id, { tags: [...new Set(given as string[])], feeConfirmed, ...(overrideReason ? { overrideReason } : {}) });
+  const appointment = c.actor.role === 'agent' && store.needsReview(patient.id)
+    ? await oneAtATime(patient.id, () => claimFirst(c, patient.id, typeId)) : await claim(c, patient.id, typeId);
+  store.saveBooking(appointment.id, { tags, feeConfirmed, ...(overrideReason ? { overrideReason } : {}) });
   c.note(`Booked ${appointment.start}`);
-  return { appointment: await describe(c, appointment) };
+  return { appointment: await replyWith(c, appointment) };
+}
+
+/** B3. This one cannot be overridden. */
+function tagsFrom(c: Context): string[] {
+  const approved = c.store.tags(), given = c.input.get('tags');
+  if (!Array.isArray(given) || !given.length || !given.every(t => approved.includes(t)))
+    throw new Refusal(409, 'tag_required', 'Choose at least one tag from the list', { field: 'tags', tags: approved });
+  return [...new Set(given as string[])];
+}
+
+/** Someone the agent has just registered can hold one booking, so an unchecked record can't fill the schedule or avoid a flag for long. */
+async function claimFirst(c: Context, patientId: string, typeId: string) {
+  const now = localNow(c.clock(), c.timeZone);
+  if ((await c.records.patientAppointments(patientId)).some(a => a.status === 'booked' && a.start > now))
+    throw new Refusal(409, 'needs_review', 'The clinic needs to check the new registration before booking again. Offer a callback.');
+  return claim(c, patientId, typeId);
 }
 
 export async function reschedule(c: Context) {
-  const { records, store } = c, { patient, appointment: old } = await upcomingFrom(c);
+  const { store } = c, { patient, appointment: old } = await upcomingFrom(c);
   const overrideReason = checkOverridableRules(c, patient.id);
   const { cancelledBy: _, ...details } = store.booking(old.id);
+  // Appointments made directly in the record system have no tag yet.
+  if (!details.tags.length) details.tags = tagsFrom(c);
   const fresh = await claim(c, patient.id, old.typeId);
   store.saveBooking(fresh.id, { ...details, ...(overrideReason ? { overrideReason } : {}) });
 
-  const released = await release(c, old, `Moved to ${fresh.start.replace('T', ' at ')}`);
+  const released = await release(c, old, `Moved to ${spoken(fresh.start)}`);
   if (released === 'already_cancelled') {
     // Someone else cancelled or moved it meanwhile. Keep their change and give back the time taken here.
-    await records.cancel(fresh.id, 'Original was changed by someone else');
-    store.markCancelled(fresh.id, c.actor.id);
+    if (await release(c, fresh, 'Original was changed by someone else') === 'failed')
+      alertStaff(c, patient, `Cancel this time by hand: ${spoken(fresh.start)}. It was taken while moving an appointment that someone else had already changed, and could not be released.`);
     throw notActive();
   }
-  if (released === 'failed') store.addCallback({
-    at: c.clock().getTime(), callerName: `${patient.firstName} ${patient.lastName}`, phone: patient.phone, patientId: patient.id, transcript: '',
-    summary: `Cancel the old time by hand: ${old.start.replace('T', ' at ')}. The patient was moved to ${fresh.start.replace('T', ' at ')}, but the old time could not be released.`,
-  });
+  if (released === 'failed')
+    alertStaff(c, patient, `Cancel the old time by hand: ${spoken(old.start)}. The patient was moved to ${spoken(fresh.start)}, but the old time could not be released.`);
   c.note(`Moved ${old.start} to ${fresh.start}${released === 'failed' ? ', old time NOT released' : ''}`);
-  return { appointment: await describe(c, fresh), oldTimeReleased: released === 'done' };
+  return { appointment: await replyWith(c, fresh), oldTimeReleased: released === 'done' };
 }
 
 export async function cancel(c: Context) {
@@ -97,6 +112,16 @@ export async function describe(c: Clinic, a: Appointment) {
   const [doctors, types] = [await c.records.doctors(), await c.records.appointmentTypes()];
   return { ...a, ...c.store.booking(a.id), doctorName: doctors.find(d => d.id === a.doctorId)?.name ?? 'Unknown doctor', typeName: types.find(t => t.id === a.typeId)?.name ?? 'Unknown type' };
 }
+
+/** The agent gets only what a caller needs to hear. Override reasons and tags can hint at why a patient was flagged. */
+export async function replyWith(c: Context, a: Appointment) {
+  const full = await describe(c, a), { id, start, end, doctorName, typeName } = full;
+  return c.actor.role === 'agent' ? { id, start, end, doctorName, typeName } : full;
+}
+
+const spoken = (start: string) => start.replace('T', ' at ');
+const alertStaff = (c: Context, p: Patient, summary: string) =>
+  c.store.addCallback({ at: c.clock().getTime(), callerName: fullName(p), phone: p.phone, patientId: p.id, transcript: '', summary });
 
 const notActive = () => new Refusal(409, 'not_active', 'This appointment was already cancelled, moved or has passed');
 
