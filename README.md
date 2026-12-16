@@ -2,7 +2,9 @@
 
 A front-desk app for a medical clinic. Staff can find and register patients, book, move and cancel appointments, and handle callbacks. It also has an API that a phone voice agent can use to do the same for callers.
 
-> **This is a demo with made-up patients. Do not enter real patient information.**
+> **This is for testing only.** It is a prototype with made-up patients, not an EMR and not the final product. Do not enter real patient information or use it in a clinic.
+
+The finished product will use the existing screens of [CARLOS](https://github.com/carlos-emr/carlos), an open-source Canadian EMR, with the CallYeah brand. The booking rules, voice agent tools and tests here are meant to carry over. The screens here are temporary.
 
 ## Run it on your computer
 
